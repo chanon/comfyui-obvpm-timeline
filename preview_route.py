@@ -63,7 +63,7 @@ DEFAULT_PREVIEW_NAME = "obvpm_h3_preview"
 # an older version is served as current -- and a fix looks like it did
 # nothing. Raise it with any change to how frames are decoded, corrected
 # or encoded.
-BUILD_VERSION = 12
+BUILD_VERSION = 13  # 13: the cut carries its newest take's workflow
 
 
 def _decode_audio(path):
@@ -228,6 +228,42 @@ class _Compensator:
         if self.gain is None:
             return seg
         return (seg * self.gain).clamp(0.0, 1.0)
+
+
+def _workflow_tags_of(entries):
+    """Container tags for a built cut: the workflow of its newest take.
+
+    A take's MP4 carries the `workflow` and `prompt` that made it, so it
+    can be dropped onto ComfyUI to open that graph; a cut built from takes
+    used to carry nothing. It now carries the newest take's -- the graph
+    that made the latest piece of the cut, which is also the one the
+    Result Preview shows after a run. Gaps and clips without tags are
+    skipped; None when no take has any (or --disable-metadata is on).
+    """
+    try:
+        from comfy.cli_args import args
+        if args.disable_metadata:
+            return None
+    except Exception:
+        pass  # not running under ComfyUI
+    import av
+
+    def mtime(e):
+        try:
+            return os.stat(e["path"]).st_mtime_ns
+        except OSError:
+            return -1
+    takes = [e for e in entries if not e.get("gap") and e.get("path")]
+    for e in sorted(takes, key=mtime, reverse=True):
+        try:
+            with av.open(e["path"]) as c:
+                tags = dict(c.metadata or {})
+        except Exception:
+            continue
+        got = {k: tags[k] for k in ("workflow", "prompt") if tags.get(k)}
+        if got:
+            return got
+    return None
 
 
 def _short(entry):
@@ -1158,7 +1194,8 @@ def _build_preview(sequence, crf, probe=False, base_folder="",
                     pieces.append({"path": bp, "from": 0, "to": b - a})
                 prog.step(prog.WORK, work % _short(e))
             prog.emit("assembling")
-            na._mux_pieces(pieces, tmp, audio)
+            na._mux_pieces(pieces, tmp, audio,
+                           metadata=_workflow_tags_of(entries))
             prog.step(prog.MUX, "assembling")
             na.replace_when_free(tmp, out_path)
         _LOG.debug("obvpm.h3: preview built at %s (%d clips, %d frames)",
@@ -1195,7 +1232,8 @@ def _build_preview(sequence, crf, probe=False, base_folder="",
             prog.step(1.0, "re-encoding %s" % _short(e))
         prog.emit("assembling")
         H3SaveVideoWithMCtx._encode_mp4(
-            out_path, torch.cat(frames, dim=0), audio, crf)
+            out_path, torch.cat(frames, dim=0), audio, crf,
+            metadata=_workflow_tags_of(entries))
         prog.step(1.0, "assembling")
     finally:
         # a build that failed part-way leaves its own temp file behind

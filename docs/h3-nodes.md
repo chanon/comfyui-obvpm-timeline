@@ -367,7 +367,9 @@ when it is available at all, is in
 ### Loading a take's settings
 
 Every take saved since workflow embedding carries the graph that made it
-in its sidecar. Select a clip in the strip and press **load settings** on
+in its sidecar. (Built cuts — the timeline preview, the Result
+Preview's `obvpm_h3_result.mp4` and exports — carry their newest take's
+workflow as MP4 tags, so they open in ComfyUI when dropped on it.) Select a clip in the strip and press **load settings** on
 the selected-clip row to replay part of that graph into the workflow you
 are editing.
 
@@ -821,6 +823,7 @@ and encoded again instead, and the log says so.
 | `conditioning` | CONDITIONING (optional) | H3 Joint Conditioning's output, stored beside the render as `.cond`. Unwired = the render cannot be refined again |
 | `layout` | JOINT (optional) | from Join Latents: the source clips and sequence lines are recorded in the sidecar, and a latent that is not that timeline is refused |
 | `source_audio` | LATENT (optional) | an AV latent whose **audio** is rendered instead of the sampled one — wire Join Latents' `latent` here when Audio Mask re-sampled the sound for lip sync. The sidecar stores the audio that was rendered |
+| `output_format` | COMBO (optional) | `mp4` (default): the MP4 only. `mkv (lossless)`: also an MKV master beside it, FFV1 RGB + 24-bit FLAC. `mkv (uncompressed)`: the same as raw RGB + 24-bit PCM, very large. See *MKV master* below |
 
 Output: `path`, the finished MP4 (the joined file for a cut in several
 segments). Wire it to H3 MCtx Result Preview to watch the cut when the
@@ -837,3 +840,16 @@ run-in before it and the lookahead after it, reproduces the
 whole-latent decode (the run-in's 17 frames are dropped). Without an
 ffmpeg binary the frames are gathered for the in-process encoder
 instead, and a warning says what that costs.
+
+**MKV master.** With an mkv `output_format` the node also writes
+`<prefix>_NNNNN.mkv` beside the MP4, fed the same blocks as they are
+decoded (one decode for both). It never goes through H.264 or 4:2:0:
+the frames are the decoded RGB, rounded to 8 bits exactly as for the
+MP4. `mkv (lossless)` stores them as FFV1 (`bgr0`, intra-only, slice
+CRCs) with 24-bit FLAC; `mkv (uncompressed)` as raw 24-bit BGR (a VFW
+track, since Matroska has no native raw RGB) with 24-bit PCM — about
+150 MB per second at 1920×1088. Both decode to the same pixels. The MP4
+is written either way: the Result Preview plays it, the sidecar pairs
+with it, and it is what goes back on a timeline. The MKV carries the
+workflow as tags, so dropping it on ComfyUI opens the graph. If the MKV
+fails, the MP4 is still saved and the error says so.

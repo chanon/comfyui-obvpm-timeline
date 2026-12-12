@@ -847,8 +847,12 @@ def replace_when_free(tmp, dst, waits=REPLACE_WAITS):
     return "overwritten"
 
 
-def _mux_pieces(pieces, out_path, audio):
+def _mux_pieces(pieces, out_path, audio, metadata=None):
     """Splice piece runs into one MP4: copy packets, one audio encode.
+
+    metadata: optional container tags (name -> str), e.g. the `workflow`
+    and `prompt` a saved take carries, so the spliced file opens in
+    ComfyUI the same way.
 
     pieces: [{"path", "from", "to"}] -- "from"/"to" are frame indices
     into that file; bridges arrive as whole little files (from 0 to
@@ -864,7 +868,13 @@ def _mux_pieces(pieces, out_path, audio):
         return (cc.name, bytes(cc.extradata or b""), cc.width,
                 cc.height, v.time_base)
 
-    with av.open(out_path, mode="w") as out:
+    # custom tag NAMES only survive in isobmff with use_metadata_tags, and
+    # ComfyUI finds a workflow by tag name (as _encode_with_ffmpeg does)
+    opts = ({"movflags": "use_metadata_tags+faststart"} if metadata
+            else None)
+    with av.open(out_path, mode="w", container_options=opts) as out:
+        for k, v in (metadata or {}).items():
+            out.metadata[k] = v
         vout = aout = layout = None
         ref = None
         offset = 0

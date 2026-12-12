@@ -60,6 +60,18 @@ _LOG = logging.getLogger("obvpm.h3")
 CHUNK = 5
 LOOKAHEAD = 2
 
+# What H3 Joint VAE Decode and Save writes. The MP4 is ALWAYS written:
+# it is the take -- the sidecar is paired with its hash, the Result
+# Preview plays it in the browser, and it can go back on a timeline to be
+# refined again. An mkv choice adds a master beside it (same name, .mkv)
+# that never went through H.264 or 4:2:0: the decoded RGB frames, either
+# losslessly compressed (FFV1, typically 3-5x smaller than raw) or stored
+# raw. Both decode to exactly the same pixels.
+FORMAT_MP4 = "mp4"
+FORMAT_MKV_LOSSLESS = "mkv (lossless)"
+FORMAT_MKV_RAW = "mkv (uncompressed)"
+OUTPUT_FORMATS = [FORMAT_MP4, FORMAT_MKV_LOSSLESS, FORMAT_MKV_RAW]
+
 
 def window_plan(total_steps, window_steps):
     """[(s, e, s0, e1)] windows over a latent of `total_steps` steps.
@@ -218,6 +230,18 @@ class H3JointRender:
                                "any value."}),
             },
             "optional": {
+                # optional and LAST, so workflows saved before it load
+                # with their widget values where they were (and mp4)
+                "output_format": (OUTPUT_FORMATS, {
+                    "default": FORMAT_MP4,
+                    "tooltip": "mp4: the H.264 MP4 only. mkv (lossless): "
+                               "also an MKV master beside it, FFV1 RGB + FLAC "
+                               "-- bit-exact decoded frames, no 4:2:0, about "
+                               "3-5x smaller than raw. mkv (uncompressed): the "
+                               "same as raw RGB + 24-bit PCM, very large "
+                               "(about 150 MB per second at 1920x1088). The "
+                               "MP4 is written either way: the Result Preview "
+                               "plays it and the timeline refines it again."}),
                 "conditioning": ("CONDITIONING", {
                     "tooltip": "The CONDITIONING the sampler ran under (H3 "
                                "Joint Conditioning's output). Stored beside "
@@ -244,9 +268,15 @@ class H3JointRender:
 
     def render(self, samples, vae, audio_vae, base_folder, filename_prefix, crf,
                window_seconds=None, conditioning=None, layout=None,
-               source_audio=None, prompt=None, extra_pnginfo=None):
+               source_audio=None, prompt=None, extra_pnginfo=None,
+               output_format=None):
         # INPUT_IS_LIST: every input is a list, one entry per segment where
         # the upscale branch ran per segment, one entry where it is shared
+        output_format = str(_one(output_format, FORMAT_MP4) or FORMAT_MP4)
+        if output_format not in OUTPUT_FORMATS:
+            raise ValueError("H3 Joint VAE Decode and Save: output_format must "
+                             "be one of %s, not %r" % (OUTPUT_FORMATS,
+                                                       output_format))
         vae, audio_vae = _one(vae), _one(audio_vae)
         base_folder = _one(base_folder, "project1")
         filename_prefix = _one(filename_prefix, "upscale")
@@ -293,12 +323,13 @@ class H3JointRender:
                           "sound": None, "declick": True})
         sound = prepared[0]["sound"] if single else join_audio(parts)
         blobs = nodes_save._workflow_blobs(prompt, extra_pnginfo)
+        tags = nodes_save._workflow_tags(blobs)
         sink = self._open_sink({
             "base_folder": base_folder, "counter": counter,
             "cut_path": cut_path, "width": width, "height": height,
             "fps": fr.FPS,
             "frames": sum(int(p["frames"]) for p in parts), "sound": sound,
-            "metadata": nodes_save._workflow_tags(blobs)})
+            "metadata": tags, "output_format": output_format})
         try:
             if single:
                 self._write(samples[0], vae, audio_vae, window_seconds, crf,
@@ -326,7 +357,8 @@ class H3JointRender:
                                 extra_meta={"segment": [k + 1, n],
                                             "cut": os.path.basename(cut_path)},
                                 prepared=prepared[k], sink=sink)
-                join_cut(parts, cut_path, crf, width, height, audio=sound)
+                join_cut(parts, cut_path, crf, width, height, audio=sound,
+                         metadata=tags)
         except BaseException:
             if sink is not None:
                 sink.abort()
@@ -344,11 +376,24 @@ class H3JointRender:
 
         ctx: base_folder, counter, cut_path, width, height, fps, frames
         (the whole cut's, empty space included), sound (the whole cut's
-        AUDIO), metadata. What it returns gets write(block) for every block of the
-        cut in order (float [n, H, W, 3], black for empty space), then
-        close() -- which raises RuntimeError when it failed -- or abort().
+        AUDIO), metadata, output_format. What it returns gets write(block)
+        for every block of the cut in order (float [n, H, W, 3], black for
+        empty space), then close() -- which raises RuntimeError when it
+        failed -- or abort().
+
+        An mkv output_format is such a sink: the MKV master is fed the very
+        blocks the MP4 is, so the frames are decoded once for both.
         """
-        return None
+        fmt = ctx.get("output_format") or FORMAT_MP4
+        if fmt == FORMAT_MP4:
+            return None
+        path = os.path.splitext(ctx["cut_path"])[0] + ".mkv"
+        _LOG.info("obvpm.h3 render: also writing %s (%s)",
+                  os.path.basename(path), fmt)
+        return MkvSink(path, int(ctx["width"]), int(ctx["height"]),
+                       int(ctx["frames"]), ctx.get("sound"),
+                       metadata=ctx.get("metadata"),
+                       raw=(fmt == FORMAT_MKV_RAW))
 
     @staticmethod
     def _prepare(samples, audio_vae, layout=None, source_audio=None):
@@ -467,6 +512,269 @@ class H3JointRender:
                   "" if conditioning else " -- no conditioning wired, so this "
                   "cut cannot be refined again")
         return {"frames": hi - lo, "sound": sound}
+
+
+# ---------------------------------------------------------------------------
+# the MKV master
+# ---------------------------------------------------------------------------
+
+class MkvSink:
+    """The finished cut as a Matroska master, fed block by block.
+
+    RGB end to end: each decoded frame is rounded to 8 bits exactly as the
+    MP4 encoder rounds it, and nothing else happens to it -- no YUV
+    matrix, no chroma subsampling, no quantiser. lossless = FFV1 (bgr0,
+    intra-only, per-slice CRCs) + 24-bit FLAC; raw = uncompressed 24-bit
+    BGR (a VFW track: Matroska has no native raw RGB) + 24-bit PCM. Both decode to the same pixels and samples. The workflow
+    goes in as Matroska tags under the names the MP4 uses.
+
+    write() never raises: it shares its blocks with the MP4 encoder (see
+    _tee), and an error thrown into that loop would cut the MP4 short too.
+    A failure is kept and reported by close() instead, after the MP4 --
+    the take -- has been written.
+    """
+
+    CHUNK = 32  # frames converted to bytes at a time, as the MP4 path does
+
+    def __init__(self, path, width, height, frames, sound, metadata=None,
+                 raw=False):
+        self.path, self.width, self.height = path, width, height
+        self.frames, self.sound, self.raw = int(frames), sound, bool(raw)
+        self.metadata = dict(metadata or {})
+        self.written = 0
+        self.failed = None
+        self._tmp = []
+        self._proc = self._errf = None
+        self._av = self._vs = self._audio = None
+        self._pts = 0
+        exe = nodes_save._ffmpeg_exe()
+        try:
+            if exe:
+                self._open_ffmpeg(exe)
+            else:
+                _LOG.warning("obvpm.h3 render: no ffmpeg binary; the MKV is "
+                             "written by the in-process encoder (slower)")
+                self._open_pyav()
+        except BaseException:
+            self._cleanup(remove_output=True)
+            raise
+
+    # ---- ffmpeg, frames on a pipe (the MP4 path's own mechanism) ----------
+    def _open_ffmpeg(self, exe):
+        import subprocess
+        import tempfile
+        args = [exe, "-v", "error", "-nostdin", "-y"]
+        n_in = 0
+        meta_path = None
+        if self.metadata:
+            # FIRST input, so -map_metadata 0 reads the tags from it
+            meta_path = nodes_save._ffmetadata_file(self.metadata)
+            self._tmp.append(meta_path)
+            args += ["-i", meta_path]
+            n_in += 1
+        v_in = n_in
+        args += ["-f", "rawvideo", "-pix_fmt", "rgb24",
+                 "-s", "%dx%d" % (self.width, self.height),
+                 "-r", str(fr.FPS), "-i", "-"]
+        n_in += 1
+        a_in = None
+        if self.sound is not None:
+            audio_path, rate, channels = nodes_save._write_audio_raw(
+                self.sound, self.frames)
+            self._tmp.append(audio_path)
+            args += ["-f", "f32le", "-ar", str(rate), "-ac", str(channels),
+                     "-i", audio_path]
+            a_in = n_in
+        args += ["-map", "%d:v:0" % v_in]
+        if a_in is not None:
+            args += ["-map", "%d:a:0" % a_in]
+        if self.raw:
+            # Matroska has no native raw RGB: it goes in as a VFW
+            # (BITMAPINFOHEADER) track, which is 24-bit BGR. ffmpeg, mpv
+            # and VLC read it; the pixels are the same bytes reordered.
+            args += ["-c:v", "rawvideo", "-pix_fmt", "bgr24",
+                     "-allow_raw_vfw", "1"]
+            if a_in is not None:
+                args += ["-c:a", "pcm_s24le"]
+        else:
+            args += ["-c:v", "ffv1", "-level", "3", "-g", "1",
+                     "-slices", "16", "-slicecrc", "1", "-pix_fmt", "bgr0"]
+            if a_in is not None:
+                args += ["-c:a", "flac", "-sample_fmt", "s32"]
+        if meta_path:
+            args += ["-map_metadata", "0"]
+        args += ["-f", "matroska", self.path]
+        # stderr to a file, not a pipe: a chatty ffmpeg could fill a pipe
+        # nobody reads while frames are still being pushed into stdin
+        fd, err_path = tempfile.mkstemp(prefix="obvpm_h3_mkv_", suffix=".log")
+        os.close(fd)
+        self._tmp.append(err_path)
+        self._errf = open(err_path, "w+b")
+        self._proc = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                      stderr=self._errf)
+
+    # ---- PyAV, when there is no ffmpeg binary ------------------------------
+    def _open_pyav(self):
+        import av
+        from fractions import Fraction
+        self._av = av.open(self.path, mode="w", format="matroska",
+                           container_options=({"allow_raw_vfw": "1"}
+                                              if self.raw else None))
+        for k, v in self.metadata.items():
+            self._av.metadata[k] = v
+        vs = self._av.add_stream("rawvideo" if self.raw else "ffv1",
+                                 rate=Fraction(fr.FPS))
+        vs.width, vs.height = self.width, self.height
+        vs.pix_fmt = "bgr24" if self.raw else "bgr0"
+        if not self.raw:
+            vs.options = {"level": "3", "g": "1", "slices": "16",
+                          "slicecrc": "1"}
+        self._vs = vs
+
+    def _pyav_audio(self):
+        import av
+        import math
+        if self.sound is None:
+            return
+        wave = self.sound["waveform"]
+        wave = wave[0] if wave.dim() == 3 else wave
+        rate = int(self.sound["sample_rate"])
+        want = int(math.ceil(rate / float(fr.FPS) * self.frames))
+        wave = wave[..., :want].float().cpu().contiguous().numpy()
+        layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(int(wave.shape[0]),
+                                                        "stereo")
+        stream = self._av.add_stream("pcm_s24le" if self.raw else "flac",
+                                     rate=rate, layout=layout)
+        stream.format = "s32"
+        frame = av.AudioFrame.from_ndarray(wave, format="fltp", layout=layout)
+        frame.sample_rate = rate
+        frame.pts = 0
+        self._audio = (stream, frame)
+
+    # ---- the sink interface ----------------------------------------------
+    def write(self, block):
+        if self.failed is not None:
+            return
+        try:
+            n = int(block.shape[0])
+            for lo in range(0, n, self.CHUNK):
+                part = block[lo:lo + self.CHUNK]
+                # ROUND, as the MP4 path does (see _encode_with_ffmpeg)
+                rgb = (part * 255).round().clamp(0, 255).byte().cpu().numpy()
+                if self._proc is not None:
+                    self._proc.stdin.write(rgb.tobytes())
+                else:
+                    self._pyav_frames(rgb)
+                self.written += int(rgb.shape[0])
+        except Exception as exc:  # never into the MP4's loop
+            self.failed = "%s: %s" % (type(exc).__name__, exc)
+            _LOG.warning("obvpm.h3 render: the MKV master failed (%s); the "
+                         "MP4 carries on", self.failed)
+            self._kill()
+
+    def _pyav_frames(self, rgb):
+        import av
+        if self._audio is None and self.sound is not None:
+            # every stream has to exist before the first packet is muxed
+            self._pyav_audio()
+        for one in rgb:
+            frame = av.VideoFrame.from_ndarray(one, format="rgb24")
+            frame.pts = self._pts
+            self._pts += 1
+            for packet in self._vs.encode(frame):
+                self._av.mux(packet)
+
+    def close(self):
+        try:
+            if self.failed is None:
+                if self._proc is not None:
+                    try:
+                        self._proc.stdin.close()
+                    except OSError:
+                        pass
+                    code = self._proc.wait()
+                    if code != 0:
+                        self.failed = "ffmpeg exited %d: %s" % (
+                            code, self._stderr()[:400])
+                elif self._av is not None:
+                    if self._audio is None and self.sound is not None:
+                        self._pyav_audio()
+                    for packet in self._vs.encode():
+                        self._av.mux(packet)
+                    if self._audio is not None:
+                        stream, frame = self._audio
+                        self._av.mux(stream.encode(frame))
+                        self._av.mux(stream.encode())
+                    self._av.close()
+                    self._av = None
+            if self.failed is None and self.written != self.frames:
+                self.failed = ("%d frames were written but the cut has %d"
+                               % (self.written, self.frames))
+            if self.failed is not None:
+                raise RuntimeError("the MKV master was not written (%s)"
+                                   % self.failed)
+            _LOG.info("obvpm.h3 render: wrote %s: %d frames, %.1f MB",
+                      self.path, self.written,
+                      os.path.getsize(self.path) / 1e6)
+        except BaseException:
+            self._cleanup(remove_output=True)
+            raise
+        self._cleanup(remove_output=False)
+
+    def abort(self):
+        self._kill()
+        self._cleanup(remove_output=True)
+
+    # ---- housekeeping -----------------------------------------------------
+    def _stderr(self):
+        if self._errf is None:
+            return ""
+        try:
+            self._errf.flush()
+            self._errf.seek(0)
+            return self._errf.read().decode("utf-8", "replace").strip()
+        except (OSError, ValueError):
+            return ""
+
+    def _kill(self):
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.kill()
+                self._proc.wait()
+            except OSError:
+                pass
+        if self._av is not None:
+            try:
+                self._av.close()
+            except Exception:
+                pass
+            self._av = None
+
+    def _cleanup(self, remove_output):
+        if self._proc is not None:
+            for pipe in (self._proc.stdin,):
+                try:
+                    if pipe is not None:
+                        pipe.close()
+                except OSError:
+                    pass
+        if self._errf is not None:
+            try:
+                self._errf.close()
+            except OSError:
+                pass
+            self._errf = None
+        for tmp in self._tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        self._tmp = []
+        if remove_output:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -592,7 +900,7 @@ def _file_blocks(path, frames, chunk=16):
                            "expected %d" % (path, got, frames))
 
 
-def join_cut(parts, out_path, crf, width, height, audio=None):
+def join_cut(parts, out_path, crf, width, height, audio=None, metadata=None):
     """Join written segments (and empty space) into one MP4.
 
     The picture is COPIED packet for packet -- every segment came out of
@@ -604,6 +912,8 @@ def join_cut(parts, out_path, crf, width, height, audio=None):
     splice, the cut is decoded and encoded again instead (slower, one
     more generation of H.264, same result otherwise). `audio` is the
     joined soundtrack when the caller already has it (join_audio).
+    `metadata` (container tags: the workflow) goes on the joined file, as
+    it does on a single-segment render.
     """
     import shutil
     import tempfile
@@ -623,7 +933,7 @@ def join_cut(parts, out_path, crf, width, height, audio=None):
                 p = dict(p, path=bp)
             pieces.append({"path": p["path"], "from": 0, "to": int(p["frames"])})
         try:
-            na._mux_pieces(pieces, out_path, audio)
+            na._mux_pieces(pieces, out_path, audio, metadata=metadata)
             how = "copied"
         except Exception as exc:
             _LOG.warning("obvpm.h3 render: the segments do not splice (%s); "
@@ -633,7 +943,7 @@ def join_cut(parts, out_path, crf, width, height, audio=None):
                 for piece in pieces:
                     yield from _file_blocks(piece["path"], piece["to"])
             nodes_save.encode_mp4_stream(out_path, blocks(), total, height,
-                                         width, audio, crf)
+                                         width, audio, crf, metadata=metadata)
             how = "re-encoded"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
